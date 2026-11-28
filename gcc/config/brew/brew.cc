@@ -1035,6 +1035,12 @@ static const struct brew_tune_info brew_tune_table[PROCESSOR_max] =
   // BRANCH_COST measured slower); an address halfword costs an instruction
   // (any non-zero cost avoids the qsort spill; 0 is 2.5% slower there)
   { &brew_espresso_costs, 4, 4, 2, 1, COSTS_N_INSNS (1) },
+  // bica: Espresso with an instruction cache instead of its instruction
+  // buffer (a design study, the simulator's --timing=bica).  Espresso's
+  // costs until the cycle model says otherwise: on a hit a taken branch
+  // costs 7 cycles instead of 10, and fetch rarely starves decode, which
+  // may change what pays (BRANCH_COST, the cost of longer instructions).
+  { &brew_espresso_costs, 4, 4, 2, 1, COSTS_N_INSNS (1) },
 };
 
 static const struct brew_tune_info *brew_tune = &brew_tune_table[PROCESSOR_GENERIC];

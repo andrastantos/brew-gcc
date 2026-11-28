@@ -26,6 +26,7 @@ enum brew_processor
 {
   PROCESSOR_GENERIC,
   PROCESSOR_ESPRESSO,
+  PROCESSOR_BICA,	/* Espresso with an instruction cache (a design study) */
   PROCESSOR_max
 };
 

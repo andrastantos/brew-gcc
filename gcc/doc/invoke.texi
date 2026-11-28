@@ -25144,6 +25144,12 @@ configured with @option{--with-tune}.
 The Espresso core: in-order, fetching instructions over a 16-bit bus,
 which makes taken branches expensive.  Compared with @samp{generic},
 multiplications cost less.
+
+@item bica
+Bica, Espresso with a small instruction cache instead of its
+instruction buffer (a design study; the simulator models it with
+@option{--timing=bica}).  For now it uses the same costs as
+@samp{espresso}.
 @end table
 
 @opindex march

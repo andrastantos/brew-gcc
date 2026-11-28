@@ -4717,10 +4717,10 @@ case "${target}" in
 	brew-*-*)
 		supported_defaults="tune"
 		case "$with_tune" in
-		"" | generic | espresso)
+		"" | generic | espresso | bica)
 			;;
 		*)
-			echo "Unknown processor used in --with-tune=$with_tune, known values: generic espresso" 1>&2
+			echo "Unknown processor used in --with-tune=$with_tune, known values: generic espresso bica" 1>&2
 			exit 1
 			;;
 		esac
