@@ -38,3 +38,6 @@ extern void brew_expand_subword_cas(rtx bool_out, rtx old_out, rtx mem, rtx expe
 extern void brew_expand_subword_rmw(rtx old_out, rtx mem, rtx val, enum rtx_code code, HOST_WIDE_INT model);
 extern const char *brew_output_masked_rmw(rtx *operands);
 extern void brew_expand_shift (enum rtx_code code, rtx *operands);
+class rtl_opt_pass;
+namespace gcc { class context; }
+extern rtl_opt_pass *make_pass_brew_stall_to_branch (gcc::context *);

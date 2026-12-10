@@ -28,3 +28,5 @@ MULTILIB_MATCHES     = march?brew-min=march?brew-nomul \
 		       march?brew-min=mno-shift
 
 
+
+PASSES_EXTRA += $(srcdir)/config/brew/brew-passes.def

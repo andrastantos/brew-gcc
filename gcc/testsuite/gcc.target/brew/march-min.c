@@ -14,6 +14,6 @@ int ashr (int a, int n) { return a >> n; }
 
 /* { dg-final { scan-assembler {call \(?__mulsi3\)?} } } */
 /* { dg-final { scan-assembler {call \(__brew_ashr\)} } } */
-/* { dg-final { scan-assembler-times {(\$[0-9a-z]+) <- \1 \+ \1} 3 } } */
+/* { dg-final { scan-assembler-times {<- (\$[0-9a-z]+) \+ \1\n} 3 } } */
 /* { dg-final { scan-assembler-not {<- [^\n]*\*} } } */
 /* { dg-final { scan-assembler-not {<<|>>} } } */
