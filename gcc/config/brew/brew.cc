@@ -51,6 +51,8 @@
 #include "predict.h"
 #include "insn-attr.h"
 #include "sched-int.h"
+#include "tree-pass.h"
+#include "rtl-iter.h"
 
 /* This file should be included last.  */
 #include "target-def.h"
@@ -1005,15 +1007,18 @@ static const struct brew_cost_table brew_default_costs =
 
 // Espresso, calibrated with the simulator's cycle model of its RTL
 // (--timing=espresso) on the code-generation tests and dhrystone
-// (brew/benchmarks), both compilers: the rtx costs hardly matter on a core
-// that spends half its cycles refilling after taken branches and an
-// eighth waiting for fetch, and the first estimates from the measured
-// timing (immediates by encoded length, a 4-instruction memory access,
-// load move cost 10, BRANCH_COST 3) made -O2 0.5-0.65% slower than the
-// generic costs.  Only a cheaper multiply pays: a multiply is one
-// instruction (it blocks the next one for a cycle), and pricing it so
-// keeps GCC from expanding multiplications by constants into longer
-// shift-and-add sequences (-0.2% cycles, -0.8% to -0.95% code at -O2).
+// (brew/benchmarks).  The rtx costs hardly matter on a fetch-bound core:
+// on Espresso V0 (2026-11-24) the first estimates from its timing
+// (immediates by encoded length, a 4-instruction memory access, load move
+// cost 10, BRANCH_COST 3) made -O2 0.5-0.65% slower than the generic
+// costs, and only a cheaper multiply paid, since it keeps GCC from
+// expanding multiplications by constants into longer shift-and-add
+// sequences (-0.8% to -1% code at -O2).  Rechecked on the current core
+// (2026-12-10: one instruction per cycle out of a 16-bit fetch, 9-cycle
+// multiply): every cost moved alone stays within 0.3% of cycles; a
+// multiply priced at its 9 cycles gains nothing and adds up to 1% code,
+// BRANCH_COST 2 or 3 and a higher load cost are slower, immediates priced
+// by length change nothing.
 static const struct brew_cost_table brew_espresso_costs =
 {
   COSTS_N_INSNS (1), // mult
@@ -1033,7 +1038,7 @@ static const struct brew_tune_info brew_tune_table[PROCESSOR_max] =
   { &brew_default_costs, 4, 4, 2, 1, 1 },
   // espresso: the generic move and branch costs (a higher load cost or
   // BRANCH_COST measured slower); an address halfword costs an instruction
-  // (any non-zero cost avoids the qsort spill; 0 is 2.5% slower there)
+  // (any non-zero cost avoids the qsort spill)
   { &brew_espresso_costs, 4, 4, 2, 1, COSTS_N_INSNS (1) },
 };
 
@@ -1628,8 +1633,8 @@ brew_asm_output_mi_thunk(
 /* Implement TARGET_SCHED_SET_SCHED_FLAGS.  Don't let the scheduler break
    dependencies: to move an increment above a memory access that uses the
    register, it rewrites $rA into $rA + -N, which turns a 16-bit load or
-   store into a 32-bit one, and a fetch-bound core loses more on the longer
-   code than it gains on the latency.  */
+   store into a 32-bit one, and on a fetch-bound core with no result
+   latency to hide that only costs.  */
 
 static void
 brew_set_sched_flags (spec_info_t spec_info)
@@ -1641,80 +1646,325 @@ brew_set_sched_flags (spec_info_t spec_info)
 #undef  TARGET_SCHED_SET_SCHED_FLAGS
 #define TARGET_SCHED_SET_SCHED_FLAGS    brew_set_sched_flags
 
-/* True if INSN accesses memory (a load, a store or an atomic sequence).  */
+/* Put an instruction that stalls execute right before a taken branch.
 
-static bool
-brew_mem_insn_p (rtx_insn *insn)
+   Espresso fetches one 16-bit word per cycle in bursts.  A taken branch
+   costs 6 cycles when a fetch burst is running (it has to end first) and
+   4 when fetch is idle.  An instruction that holds the execute stage lets
+   fetch fill its queue and stop, or ends the burst itself, so when it
+   comes shortly before a taken branch the two share one fetch restart
+   (measured on the simulator's cycle model of the RTL, in a loop):
+
+     store        followed by one 16-bit instruction and the branch: about
+		  5 cycles saved (4 with the branch right after it);
+     multiply     at most two halfwords before the branch: 2 saved;
+     load         at most one halfword before the branch: 1 saved.
+
+   Elsewhere such an instruction costs the same wherever it is, and before
+   a branch that falls through the position makes no difference.  So for
+   every block that ends in a jump, and every stretch of code before a
+   call, if no such instruction is in its window yet, this pass brings the
+   last store there (or else the last multiply, or else the last load): the
+   instructions after it that don't depend on it, directly or through
+   others that stay, move above it.  The pipeline description can't express
+   this, since it describes no fetch; the scheduler's order is kept
+   otherwise.  Opt kernels (brew/benchmarks/opt) with the description of
+   the new core, at -O2: without this pass 0.6% more cycles than with it
+   (sieve 23%, fir_q15 6%).  */
+
+enum brew_stall_kind { BREW_STALL_NONE, BREW_STALL_LOAD, BREW_STALL_MULT, BREW_STALL_STORE };
+
+/* Halfwords of INSN, if it is certainly a 16-bit instruction, else 2 (at
+   least 32 bits).  */
+
+static int
+brew_insn_halfwords (rtx_insn *insn)
 {
-  if (!NONDEBUG_INSN_P (insn) || recog_memoized (insn) < 0)
-    return false;
-  switch (get_attr_type (insn))
+  rtx pat = PATTERN (insn);
+  if (GET_CODE (pat) != SET || !REG_P (SET_DEST (pat)))
+    return 2;
+  rtx src = SET_SRC (pat);
+  auto tiny = [] (rtx x) { return CONST_INT_P (x) && IN_RANGE (INTVAL (x), -7, 7); };
+  bool shrt;
+  switch (GET_CODE (src))
     {
-    case TYPE_LOAD: case TYPE_LOADN: case TYPE_STORE: case TYPE_STOREN:
-    case TYPE_MULTI:
-      return true;
+    case REG:
+      shrt = true;
+      break;
+    case CONST_INT:
+      shrt = tiny (src);
+      break;
+    case PLUS:
+    case MINUS:
+      shrt = REG_P (XEXP (src, 0)) && (REG_P (XEXP (src, 1)) || tiny (XEXP (src, 1)));
+      break;
+    case AND:
+    case IOR:
+    case XOR:
+    case MULT:
+      shrt = REG_P (XEXP (src, 0)) && REG_P (XEXP (src, 1));
+      break;
+    case NEG:
+    case NOT:
+      shrt = REG_P (XEXP (src, 0));
+      break;
     default:
-      return false;
+      shrt = false;
     }
+  return shrt ? 1 : 2;
 }
 
-/* True if INSN is an ALU operation, a shift or a multiplication.  */
+/* What kind of stalling instruction INSN is, if this pass can move it:
+   one SET of a register from memory or a register product, or of memory
+   from a register.  */
 
-static bool
-brew_alu_insn_p (rtx_insn *insn)
+static enum brew_stall_kind
+brew_stall_kind (rtx_insn *insn)
 {
-  if (!NONDEBUG_INSN_P (insn) || recog_memoized (insn) < 0)
-    return false;
-  enum attr_type t = get_attr_type (insn);
-  return t == TYPE_ALU || t == TYPE_SHIFT || t == TYPE_MULT;
+  if (!NONDEBUG_INSN_P (insn) || RTX_FRAME_RELATED_P (insn)
+      || find_reg_note (insn, REG_EH_REGION, NULL_RTX))
+    return BREW_STALL_NONE;
+  rtx pat = PATTERN (insn);
+  if (GET_CODE (pat) != SET)
+    return BREW_STALL_NONE;
+  rtx dest = SET_DEST (pat), src = SET_SRC (pat);
+  if (MEM_P (dest))
+    return REG_P (src) && !MEM_VOLATILE_P (dest) ? BREW_STALL_STORE : BREW_STALL_NONE;
+  if (!REG_P (dest))
+    return BREW_STALL_NONE;
+  if (GET_CODE (src) == ZERO_EXTEND || GET_CODE (src) == SIGN_EXTEND)
+    src = XEXP (src, 0);
+  if (MEM_P (src))
+    return MEM_VOLATILE_P (src) ? BREW_STALL_NONE : BREW_STALL_LOAD;
+  if (GET_CODE (src) == MULT && REG_P (XEXP (src, 0)) && REG_P (XEXP (src, 1)))
+    return BREW_STALL_MULT;
+  return BREW_STALL_NONE;
 }
 
-/* True if BB can be reached by a jump (not only by falling through).  */
+/* The most halfwords that may lie between a stalling instruction of KIND
+   and the branch.  */
+
+static int
+brew_stall_window (enum brew_stall_kind kind)
+{
+  return kind == BREW_STALL_MULT ? 2 : 1;
+}
+
+/* True if X mentions memory.  */
 
 static bool
-brew_jump_target_p (basic_block bb)
+brew_mentions_mem_p (rtx x)
 {
-  edge e;
-  edge_iterator ei;
-  FOR_EACH_EDGE (e, ei, bb->preds)
-    if (!(e->flags & EDGE_FALLTHRU))
+  subrtx_iterator::array_type array;
+  FOR_EACH_SUBRTX (iter, array, x, ALL)
+    if (MEM_P (*iter))
       return true;
   return false;
 }
 
-/* Implement TARGET_SCHED_REORDER.  After a taken branch Espresso refills
-   its instruction queue with a fetch burst, and a load or store that
-   reaches the memory unit while the burst runs waits for it, blocking the
-   instructions behind it; one instruction ahead of it gives the burst time
-   to end.  The pipeline description can't see this, since it describes no
-   fetch and starts every block afresh.  So in the final schedule (after
-   register allocation), if a block that a jump can reach would start with
-   a memory access, start it with a ready ALU instruction instead.  */
+/* For note_stores: whether a store goes to memory, or to a register
+   mentioned in another instruction.  */
 
-static int
-brew_sched_reorder (FILE *, int, rtx_insn **ready, int *n_readyp, int clock)
+struct brew_conflict_data
 {
-  int n = *n_readyp;
-  if (reload_completed && clock == 0 && n > 1 && brew_mem_insn_p (ready[n - 1])
-      && brew_jump_target_p (BLOCK_FOR_INSN (ready[n - 1])))
-    for (int i = n - 2; i >= 0; i--)
-      if (brew_alu_insn_p (ready[i]))
-	{
-	  rtx_insn *insn = ready[i];
-	  memmove (&ready[i], &ready[i + 1], (n - 1 - i) * sizeof (*ready));
-	  ready[n - 1] = insn;
-	  break;
-	}
-  return 1;
+  rtx other;     // the other instruction's pattern
+  bool conflict; // a register it mentions is stored
+  bool mem;      // memory is stored
+};
+
+static void
+brew_note_conflict (rtx dest, const_rtx, void *data)
+{
+  struct brew_conflict_data *d = (struct brew_conflict_data *) data;
+  if (MEM_P (dest))
+    d->mem = true;
+  else if (reg_overlap_mentioned_p (dest, d->other))
+    d->conflict = true;
 }
 
-#undef  TARGET_SCHED_REORDER
-#define TARGET_SCHED_REORDER            brew_sched_reorder
+/* True if INSN must stay where it is.  */
 
+static bool
+brew_barrier_p (rtx_insn *insn)
+{
+  return (!NONDEBUG_INSN_P (insn) || CALL_P (insn) || JUMP_P (insn)
+	  || RTX_FRAME_RELATED_P (insn) || volatile_insn_p (PATTERN (insn))
+	  || find_reg_note (insn, REG_EH_REGION, NULL_RTX));
+}
 
+/* True if A and B, two instructions of a block, can change places: no
+   register one stores is mentioned by the other, and no memory one stores
+   is accessed by the other.  */
 
+static bool
+brew_independent_p (rtx_insn *a, rtx_insn *b)
+{
+  if (brew_barrier_p (a) || brew_barrier_p (b))
+    return false;
+  struct brew_conflict_data da = { PATTERN (b), false, false };
+  struct brew_conflict_data db = { PATTERN (a), false, false };
+  note_stores (a, brew_note_conflict, &da);
+  note_stores (b, brew_note_conflict, &db);
+  if (da.conflict || db.conflict)
+    return false;
+  if ((da.mem && brew_mentions_mem_p (PATTERN (b)))
+      || (db.mem && brew_mentions_mem_p (PATTERN (a))))
+    return false;
+  return true;
+}
 
+/* Look at the code before BRANCH (a jump or call) in its block, and move a
+   stalling instruction next to it if none is there yet: the instructions
+   between them that don't depend on it, directly or through others that
+   stay, move above it.  */
 
+static void
+brew_stall_to_branch_1 (rtx_insn *branch)
+{
+  basic_block bb = BLOCK_FOR_INSN (branch);
+  // The instructions before the branch, back to the block's start or the
+  // previous call or jump, nearest first.
+  auto_vec<rtx_insn *, 32> insns;
+  for (rtx_insn *insn = PREV_INSN (branch);
+       insn && !NOTE_INSN_BASIC_BLOCK_P (insn) && !LABEL_P (insn)
+       && BLOCK_FOR_INSN (insn) == bb; insn = PREV_INSN (insn))
+    if (NONDEBUG_INSN_P (insn))
+      {
+	if (CALL_P (insn) || JUMP_P (insn))
+	  break;
+	insns.safe_push (insn);
+      }
+  // Nothing to do if a stalling instruction is in its window already.
+  int h = 0;
+  for (rtx_insn *insn : insns)
+    {
+      enum brew_stall_kind k = brew_stall_kind (insn);
+      if (k != BREW_STALL_NONE && h <= brew_stall_window (k))
+	return;
+      h += brew_insn_halfwords (insn);
+      if (h > 2)
+	break;
+    }
+  // Try the last store, then the last multiply, then the last load.
+  for (enum brew_stall_kind kind : { BREW_STALL_STORE, BREW_STALL_MULT, BREW_STALL_LOAD })
+    {
+      unsigned c;
+      for (c = 0; c < insns.length (); c++)
+	if (brew_stall_kind (insns[c]) == kind)
+	  break;
+      if (c == insns.length () || c == 0)
+	continue;
+      rtx_insn *stall = insns[c];
+      // Which of the instructions after it must stay after it.
+      auto_vec<rtx_insn *, 32> stay, hoist;
+      int gap = 0;
+      for (int i = c - 1; i >= 0; i--)
+	{
+	  rtx_insn *y = insns[i];
+	  bool dep = !brew_independent_p (stall, y);
+	  for (unsigned j = 0; !dep && j < stay.length (); j++)
+	    dep = !brew_independent_p (stay[j], y);
+	  if (dep)
+	    {
+	      stay.safe_push (y);
+	      gap += brew_insn_halfwords (y);
+	    }
+	  else
+	    hoist.safe_push (y);
+	}
+      if (gap > brew_stall_window (kind) || hoist.is_empty ())
+	continue;
+      // A store does best with one 16-bit instruction after it.
+      if (kind == BREW_STALL_STORE && gap == 0
+	  && brew_insn_halfwords (hoist.last ()) == 1)
+	{
+	  hoist.pop ();
+	  if (hoist.is_empty ())
+	    continue;
+	}
+      if (dump_file)
+	fprintf (dump_file, "branch %d: %d insns above stalling insn %d\n",
+		 INSN_UID (branch), hoist.length (), INSN_UID (stall));
+      for (rtx_insn *y : hoist)
+	{
+	  // Debug binds between the stall and Y that use a register Y sets
+	  // would see its new value: their variables become unknown there.
+	  for (rtx_insn *d = NEXT_INSN (stall); d != y; d = NEXT_INSN (d))
+	    if (DEBUG_BIND_INSN_P (d)
+		&& !VAR_LOC_UNKNOWN_P (INSN_VAR_LOCATION_LOC (d)))
+	      {
+		struct brew_conflict_data dd = { INSN_VAR_LOCATION_LOC (d), false, false };
+		note_stores (y, brew_note_conflict, &dd);
+		if (dd.conflict)
+		  {
+		    INSN_VAR_LOCATION_LOC (d) = gen_rtx_UNKNOWN_VAR_LOC ();
+		    df_insn_rescan_debug_internal (d);
+		  }
+	      }
+	  reorder_insns (y, y, PREV_INSN (stall));
+	  df_insn_rescan (y);
+	}
+      return;
+    }
+}
+
+static unsigned int
+brew_stall_to_branch_execute (void)
+{
+  basic_block bb;
+  FOR_EACH_BB_FN (bb, cfun)
+    {
+      auto_vec<rtx_insn *, 8> branches;
+      rtx_insn *insn;
+      FOR_BB_INSNS (bb, insn)
+	if (CALL_P (insn) || (JUMP_P (insn) && insn == BB_END (bb)))
+	  branches.safe_push (insn);
+      for (rtx_insn *branch : branches)
+	brew_stall_to_branch_1 (branch);
+    }
+  return 0;
+}
+
+namespace {
+
+const pass_data pass_data_brew_stall_to_branch =
+{
+  RTL_PASS, /* type */
+  "brew_stall_to_branch", /* name */
+  OPTGROUP_NONE, /* optinfo_flags */
+  TV_NONE, /* tv_id */
+  0, /* properties_required */
+  0, /* properties_provided */
+  0, /* properties_destroyed */
+  0, /* todo_flags_start */
+  TODO_df_finish, /* todo_flags_finish */
+};
+
+class pass_brew_stall_to_branch : public rtl_opt_pass
+{
+public:
+  pass_brew_stall_to_branch (gcc::context *ctxt)
+    : rtl_opt_pass (pass_data_brew_stall_to_branch, ctxt)
+  {}
+
+  bool gate (function *) final override
+  {
+    return optimize > 0 && flag_schedule_insns_after_reload;
+  }
+
+  unsigned int execute (function *) final override
+  {
+    return brew_stall_to_branch_execute ();
+  }
+};
+
+} // anon namespace
+
+rtl_opt_pass *
+make_pass_brew_stall_to_branch (gcc::context *ctxt)
+{
+  return new pass_brew_stall_to_branch (ctxt);
+}
 
 struct gcc_target targetm = TARGET_INITIALIZER;
 

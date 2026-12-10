@@ -17,47 +17,43 @@
 ;; along with GCC; see the file COPYING3.  If not see
 ;; <http://www.gnu.org/licenses/>.
 
-;; Espresso issues one instruction per cycle, in order, and keeps the
-;; result register reserved until write-back, so a dependent instruction
-;; waits (latency 3: two instructions in between hide it).  The timing is
-;; from anachron/docs/cpu_espresso/instruction_timing.rst, measured on the
-;; RTL; the simulator's cycle model (--timing=espresso) reproduces it.
-;; Fetch over the 16-bit bus and taken branches are not modelled here.
-;; Brew has no other core, so every -mtune uses this description.
+;; Espresso executes one instruction per cycle, in order, and an
+;; instruction can use the result of the one before it: there is no result
+;; latency to schedule around.  A load, a store or a multiply holds the
+;; execute stage until it is done (DRAM with the bus idle: a 32-bit load 5
+;; cycles, an 8- or 16-bit one 4, a 32-bit store 3, an 8- or 16-bit one 2;
+;; a multiply 9).  The timing is from anachron/docs/cpu_espresso/
+;; instruction_timing.rst, measured on the RTL; the simulator's cycle model
+;; (--timing=espresso) reproduces it.  What sets the pace is instruction
+;; fetch over the 16-bit bus, which this description can't express: the
+;; pass in brew.cc that puts a load, store or multiply next to a taken
+;; branch (brew_stall_to_branch) handles the part of it that depends on the
+;; order of instructions.  Brew has no other core, so every -mtune uses
+;; this description.
 
 (define_automaton "espresso")
 (define_cpu_unit "espresso_issue" "espresso")
 
-;; ALU operations, moves, immediates and shifts: one cycle, result after 3.
-(define_insn_reservation "espresso_alu" 3
-  (eq_attr "type" "alu,shift")
+(define_insn_reservation "espresso_alu" 1
+  (eq_attr "type" "alu,shift,branch,jump,call,return,multi")
   "espresso_issue")
 
-;; The multiplier blocks the next instruction for a cycle.
-(define_insn_reservation "espresso_mult" 3
+(define_insn_reservation "espresso_mult" 9
   (eq_attr "type" "mult")
-  "espresso_issue*2")
+  "espresso_issue*9")
 
-;; A load stalls the pipeline until its data is back: the instruction after
-;; it still issues, those after wait (32-bit: 3 cycles, data after 6;
-;; 8/16-bit: 2 cycles, data after 5).
-(define_insn_reservation "espresso_load" 6
+(define_insn_reservation "espresso_load" 5
   (eq_attr "type" "load")
-  "espresso_issue,nothing,espresso_issue*3")
+  "espresso_issue*5")
 
-(define_insn_reservation "espresso_loadn" 5
+(define_insn_reservation "espresso_loadn" 4
   (eq_attr "type" "loadn")
-  "espresso_issue,nothing,espresso_issue*2")
+  "espresso_issue*4")
 
-;; Stores are posted: the memory unit waits until the bus accepts the beats.
 (define_insn_reservation "espresso_store" 1
   (eq_attr "type" "store")
-  "espresso_issue*2")
+  "espresso_issue*3")
 
 (define_insn_reservation "espresso_storen" 1
   (eq_attr "type" "storen")
-  "espresso_issue")
-
-(define_insn_reservation "espresso_branch" 1
-  (eq_attr "type" "branch,jump,call,return,multi")
-  "espresso_issue")
+  "espresso_issue*2")
